@@ -34,18 +34,25 @@ type Tree struct {
 
 // Model is the raw, format-independent representation of an XGBoost model.
 type Model struct {
-	Version     [3]int
-	Booster     string // "gbtree" or "dart"
-	Objective   string
-	BaseScore   float32 // as stored in learner_model_param (output space)
-	NumFeature  int
-	NumClass    int
-	NumTarget   int
-	Trees       []Tree
-	TreeInfo    []int     // output group of every tree
-	TreeWeights []float32 // DART weight_drop (nil for gbtree)
-	FeatureNames []string
-	FeatureTypes []string
+	Version            [3]int
+	Booster            string // "gbtree", "dart", or "gblinear"
+	Objective          string
+	BaseScores         []float32 // length 1 or NumGroup (as stored in learner_model_param, output space)
+	NumFeature         int
+	NumClass           int
+	NumTarget          int
+	NumParallelTree    int
+	BoostedRounds      int
+	Trees              []Tree
+	TreeInfo           []int     // output group of every tree in Trees
+	TreeWeights        []float32 // DART weight_drop (nil for gbtree)
+	IterationIndptr    []int     // round r uses Trees[IterationIndptr[r] : IterationIndptr[r+1]]
+	RawIterationIndptr []int     // round r uses PrimaryTrees[RawIterationIndptr[r] : RawIterationIndptr[r+1]]
+	PrimaryTrees       []int     // index in Trees of the primary (g=0) tree for each physical tree
+	LinearWeights      []float32 // gblinear weights: length (NumFeature + 1) * NumGroup
+	FeatureNames       []string
+	FeatureTypes       []string
+	Attributes         map[string]string
 }
 
 // Parse detects the format (JSON or UBJSON) and parses the model.
@@ -179,24 +186,41 @@ func intParam(m map[string]any, p path, key string, def int) (int, error) {
 	return n, nil
 }
 
-// parseBaseScore handles "5E-1" (XGBoost < 3) as well as "[5E-1]" (XGBoost >= 3).
-func parseBaseScore(v any) (float32, error) {
+// parseBaseScores handles "5E-1" (XGBoost < 3), "[5E-1]" (XGBoost >= 3),
+// and vector base_score strings or arrays like "[0.2, 0.5, 0.3]".
+func parseBaseScores(v any) ([]float32, error) {
+	switch v.(type) {
+	case []any, []float32, []float64:
+		vals, err := toFloat32s(v, path{"base_score"})
+		if err != nil {
+			return nil, err
+		}
+		if len(vals) == 0 {
+			return nil, errors.New("xgbmodel: base_score array is empty")
+		}
+		return vals, nil
+	}
 	s, ok := scalarString(v)
 	if !ok {
-		return 0, fmt.Errorf("xgbmodel: base_score: unexpected type %T", v)
+		return nil, fmt.Errorf("xgbmodel: base_score: unexpected type %T", v)
 	}
 	s = strings.TrimSpace(s)
 	s = strings.TrimPrefix(s, "[")
 	s = strings.TrimSuffix(s, "]")
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil, errors.New("xgbmodel: base_score is empty")
+	}
 	parts := strings.Split(s, ",")
-	if len(parts) != 1 {
-		return 0, fmt.Errorf("xgbmodel: vector base_score with %d entries is not supported", len(parts))
+	out := make([]float32, 0, len(parts))
+	for _, part := range parts {
+		f, err := strconv.ParseFloat(strings.TrimSpace(part), 32)
+		if err != nil {
+			return nil, fmt.Errorf("xgbmodel: base_score: %w", err)
+		}
+		out = append(out, float32(f))
 	}
-	f, err := strconv.ParseFloat(strings.TrimSpace(parts[0]), 32)
-	if err != nil {
-		return 0, fmt.Errorf("xgbmodel: base_score: %w", err)
-	}
-	return float32(f), nil
+	return out, nil
 }
 
 func toFloat32s(v any, p path) ([]float32, error) {
@@ -358,11 +382,11 @@ func fromGeneric(root any) (*Model, error) {
 		return nil, err
 	}
 	if v, ok := lmp["base_score"]; ok {
-		if m.BaseScore, err = parseBaseScore(v); err != nil {
+		if m.BaseScores, err = parseBaseScores(v); err != nil {
 			return nil, err
 		}
 	} else {
-		m.BaseScore = 0.5
+		m.BaseScores = []float32{0.5}
 	}
 	if m.NumFeature, err = intParam(lmp, lmpPath, "num_feature", 0); err != nil {
 		return nil, err
@@ -375,6 +399,15 @@ func fromGeneric(root any) (*Model, error) {
 	}
 	if m.NumFeature < 0 || m.NumClass < 0 || m.NumTarget < 1 {
 		return nil, errors.New("xgbmodel: invalid learner_model_param")
+	}
+
+	if attrObj, ok := learner["attributes"].(map[string]any); ok {
+		m.Attributes = make(map[string]string, len(attrObj))
+		for k, av := range attrObj {
+			if s, ok := scalarString(av); ok {
+				m.Attributes[k] = s
+			}
+		}
 	}
 
 	obj, op, err := fieldObj(learner, lp, "objective")
@@ -417,10 +450,39 @@ func fromGeneric(root any) (*Model, error) {
 			}
 		}
 	case "gblinear":
-		return nil, errors.New("xgbmodel: gblinear models are not supported")
+		modelObj, mp, err = fieldObj(gb, gbp, "model")
+		if err != nil {
+			return nil, err
+		}
+		if m.BoostedRounds, err = intParam(modelObj, mp, "boosted_rounds", 0); err != nil {
+			return nil, err
+		}
+		wv, err := field(modelObj, mp, "weights")
+		if err != nil {
+			return nil, err
+		}
+		if m.LinearWeights, err = toFloat32s(wv, append(mp, "weights")); err != nil {
+			return nil, err
+		}
+		return m, nil
 	default:
 		return nil, fmt.Errorf("xgbmodel: unknown booster %q", gbName)
 	}
+	if err != nil {
+		return nil, err
+	}
+
+	m.NumParallelTree = 1
+	if gmp, ok := modelObj["gbtree_model_param"].(map[string]any); ok {
+		npt, err := intParam(gmp, append(mp, "gbtree_model_param"), "num_parallel_tree", 1)
+		if err != nil {
+			return nil, err
+		}
+		if npt >= 1 {
+			m.NumParallelTree = npt
+		}
+	}
+	rawIndptr, err := optInt64Field(modelObj, mp, "iteration_indptr")
 	if err != nil {
 		return nil, err
 	}
@@ -453,7 +515,11 @@ func fromGeneric(root any) (*Model, error) {
 	if m.TreeWeights != nil {
 		expWeights = make([]float32, 0, len(treesArr))
 	}
+	rawToExpanded := make([]int, len(treesArr)+1)
+	m.PrimaryTrees = make([]int, 0, len(treesArr))
 	for i, tv := range treesArr {
+		rawToExpanded[i] = len(expTrees)
+		m.PrimaryTrees = append(m.PrimaryTrees, len(expTrees))
 		tp := append(append(path{}, mp...), "trees", strconv.Itoa(i))
 		to, err := getObj(tv, tp)
 		if err != nil {
@@ -489,11 +555,42 @@ func fromGeneric(root any) (*Model, error) {
 			}
 		}
 	}
+	rawToExpanded[len(treesArr)] = len(expTrees)
 	m.Trees = expTrees
 	m.TreeInfo = expInfo
 	if m.TreeWeights != nil {
 		m.TreeWeights = expWeights
 	}
+	if len(rawIndptr) >= 2 && int(rawIndptr[len(rawIndptr)-1]) == len(treesArr) {
+		m.RawIterationIndptr = make([]int, len(rawIndptr))
+		m.IterationIndptr = make([]int, len(rawIndptr))
+		for i, idx := range rawIndptr {
+			if idx < 0 || int(idx) > len(treesArr) {
+				return nil, fmt.Errorf("xgbmodel: iteration_indptr[%d]=%d out of range", i, idx)
+			}
+			m.RawIterationIndptr[i] = int(idx)
+			m.IterationIndptr[i] = rawToExpanded[int(idx)]
+		}
+	} else if len(treesArr) > 0 {
+		numGroup := max(m.NumClass, m.NumTarget, 1)
+		step := m.NumParallelTree
+		if len(expTrees) == len(treesArr) {
+			step = numGroup * m.NumParallelTree
+		}
+		if step < 1 {
+			step = 1
+		}
+		for pos := 0; pos < len(treesArr); pos += step {
+			m.RawIterationIndptr = append(m.RawIterationIndptr, pos)
+			m.IterationIndptr = append(m.IterationIndptr, rawToExpanded[pos])
+		}
+		m.RawIterationIndptr = append(m.RawIterationIndptr, len(treesArr))
+		m.IterationIndptr = append(m.IterationIndptr, len(expTrees))
+	} else {
+		m.RawIterationIndptr = []int{0}
+		m.IterationIndptr = []int{0}
+	}
+	m.BoostedRounds = max(len(m.IterationIndptr)-1, 0)
 	return m, nil
 }
 

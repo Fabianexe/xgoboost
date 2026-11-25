@@ -47,10 +47,11 @@ type RawTree struct {
 
 // Tree is a compiled tree.
 type Tree struct {
-	Group     int
-	NumLeaves int
-	Words     int       // number of 32-bit words of the leaf bit vector
-	Leaves    []float32 // leaf values in in-order (bit) order
+	Group       int
+	NumLeaves   int
+	Words       int       // number of 32-bit words of the leaf bit vector
+	Leaves      []float32 // leaf values in in-order (bit) order
+	LeafNodeIDs []int32   // original XGBoost node ID for each leaf in Leaves
 
 	// Internal nodes in pre-order.
 	Off2 []int32   // index into the doubled feature vector
@@ -62,29 +63,13 @@ type Tree struct {
 	// Dense masks for trees with Words == 1: Dense[i].
 	Dense []uint32
 
-	// Partitioned masks for numerical trees with Words == 2 (33..64 leaves):
-	// each internal node touches either only word 0, only word 1, or both.
-	W0TileOff  []int32
-	W0Thr      []float32
-	W0Mask     []uint32
-	W1TileOff  []int32
-	W1Thr      []float32
-	W1Mask     []uint32
-	W01TileOff []int32
-	W01Thr     []float32
-	W01Mask0   []uint32
-	W01Mask1   []uint32
-	w0Off2     []int32
-	w1Off2     []int32
-	w01Off2    []int32
-
-	// Top-5 subtree QuickScorer for deep numerical trees (Words > 2):
-	// resolves the top <= 5 levels (<= 32 exit edges) via single-word SIMD
+	// Top-4 subtree QuickScorer for deep numerical trees (Words >= 2):
+	// resolves the top <= 4 levels (<= 16 exit edges) via single-word SIMD
 	// QuickScorer and then continues from TopExit[edge] in Nodes.
 	TopTileOff []int32
 	TopThr     []float32
 	TopMask    []uint32
-	TopExit    []int32 // < 0: ^leafIdx, >= 0: node index in Nodes
+	TopExit    []int32 // node index in Nodes (>= 0)
 	topOff2    []int32
 
 	// Ranged masks (all trees): node i touches words MaskLo[i] ..
@@ -114,12 +99,17 @@ type TNode struct {
 // Ensemble is a compiled XGBoost model.
 type Ensemble struct {
 	NumFeature int       // stride of an input row
-	NumGroup   int       // number of output groups (classes)
-	Base       []float32 // base margin per group (incl. folded constant trees)
+	NumGroup   int       // number of output groups (classes or targets)
+	Base       []float32 // base margin per group
 	Used       []int32   // compact feature index -> input feature index
 	Trees      []Tree
-	HasCat     bool
 	MaxWords   int
+
+	IsLinear       bool
+	LinearWeights  []float32 // length (NumFeature + 1) * NumGroup
+	TreeIterIndptr []int     // boosting round -> index in Trees
+	RawIterIndptr  []int     // boosting round -> index in PrimaryTrees
+	PrimaryTrees   []int32   // physical tree index -> index in Trees
 
 	// Batch configuration.
 	Lanes     int // SIMD lanes (float32)
@@ -133,17 +123,24 @@ type Ensemble struct {
 
 // Compile compiles trees into an Ensemble. groups[i] is the output group of
 // tree i, weights (may be nil) are per-tree multipliers (DART), base is the
-// base margin that is added to every group.
-func Compile(numFeature, numGroup int, trees []RawTree, groups []int, weights []float32, base float32) (*Ensemble, error) {
+// base margin per group (length 1 or numGroup).
+func Compile(numFeature, numGroup int, trees []RawTree, groups []int, weights []float32, base []float32) (*Ensemble, error) {
 	if numGroup < 1 {
 		return nil, errors.New("engine: numGroup must be >= 1")
 	}
 	if len(groups) != len(trees) || (weights != nil && len(weights) != len(trees)) {
 		return nil, errors.New("engine: groups/weights length mismatch")
 	}
+	if len(base) != 1 && len(base) != numGroup {
+		return nil, fmt.Errorf("engine: base length %d does not match numGroup=%d", len(base), numGroup)
+	}
 	e := &Ensemble{NumFeature: numFeature, NumGroup: numGroup, Base: make([]float32, numGroup)}
-	for g := range e.Base {
-		e.Base[g] = base
+	if len(base) == 1 {
+		for g := range e.Base {
+			e.Base[g] = base[0]
+		}
+	} else {
+		copy(e.Base, base)
 	}
 
 	// Pass 1: validate trees and collect used features.
@@ -173,28 +170,52 @@ func Compile(numFeature, numGroup int, trees []RawTree, groups []int, weights []
 	e.Used = order
 	fu := int32(len(order))
 
-	// Pass 2: compile.
+	// Pass 2: compile all trees (preserving 1:1 indices for iteration_range and pred_leaf).
 	for ti := range trees {
 		w := float32(1)
 		if weights != nil {
 			w = weights[ti]
 		}
 		t := &trees[ti]
-		if t.Left[0] < 0 { // constant tree: fold into base margin
-			e.Base[groups[ti]] += t.Cond[0] * w
-			continue
-		}
 		ct := compileTree(t, w, compact, fu)
 		ct.Group = groups[ti]
-		if len(ct.CatBits) > 0 {
-			e.HasCat = true
-		}
 		e.MaxWords = max(e.MaxWords, ct.Words)
 		e.Trees = append(e.Trees, ct)
 	}
 	e.configure(simdLanes())
 	e.buildQS()
 	e.buildStripes()
+	return e, nil
+}
+
+// CompileLinear compiles a gblinear model into an Ensemble.
+func CompileLinear(numFeature, numGroup int, weights []float32, base []float32) (*Ensemble, error) {
+	if numGroup < 1 {
+		return nil, errors.New("engine: numGroup must be >= 1")
+	}
+	if len(base) != 1 && len(base) != numGroup {
+		return nil, fmt.Errorf("engine: base length %d does not match numGroup=%d", len(base), numGroup)
+	}
+	wantW := (numFeature + 1) * numGroup
+	if len(weights) != wantW {
+		return nil, fmt.Errorf("engine: linear weights length %d != %d", len(weights), wantW)
+	}
+	e := &Ensemble{
+		NumFeature:    numFeature,
+		NumGroup:      numGroup,
+		Base:          make([]float32, numGroup),
+		IsLinear:      true,
+		LinearWeights: make([]float32, len(weights)),
+	}
+	if len(base) == 1 {
+		for g := range e.Base {
+			e.Base[g] = base[0]
+		}
+	} else {
+		copy(e.Base, base)
+	}
+	copy(e.LinearWeights, weights)
+	e.configure(simdLanes())
 	return e, nil
 }
 
@@ -211,9 +232,6 @@ func (e *Ensemble) configure(lanes int) {
 		t := &e.Trees[i]
 		bs := int32(e.BlockSize)
 		t.TileOff = scaleOffsets(t.Off2, bs)
-		t.W0TileOff = scaleOffsets(t.w0Off2, bs)
-		t.W1TileOff = scaleOffsets(t.w1Off2, bs)
-		t.W01TileOff = scaleOffsets(t.w01Off2, bs)
 		t.TopTileOff = scaleOffsets(t.topOff2, bs)
 	}
 }
@@ -291,6 +309,7 @@ func compileTree(t *RawTree, weight float32, compact map[int32]int32, fu int32) 
 	leftHi := make([]int32, n)
 	var preorder []int32
 	var leaves []float32
+	var leafNodeIDs []int32
 	type frame struct {
 		u     int32
 		state uint8
@@ -302,6 +321,7 @@ func compileTree(t *RawTree, weight float32, compact map[int32]int32, fu int32) 
 		if t.Left[u] < 0 {
 			leafIdx[u] = int32(len(leaves))
 			leaves = append(leaves, t.Cond[u]*weight)
+			leafNodeIDs = append(leafNodeIDs, u)
 			stack = stack[:len(stack)-1]
 			continue
 		}
@@ -320,7 +340,7 @@ func compileTree(t *RawTree, weight float32, compact map[int32]int32, fu int32) 
 		}
 	}
 
-	ct := Tree{NumLeaves: len(leaves), Leaves: leaves}
+	ct := Tree{NumLeaves: len(leaves), Leaves: leaves, LeafNodeIDs: leafNodeIDs}
 	ct.Words = (len(leaves) + WordBits - 1) / WordBits
 
 	catID := make(map[int32]int32)
@@ -369,26 +389,6 @@ func compileTree(t *RawTree, weight float32, compact map[int32]int32, fu int32) 
 		}
 		if ct.Words == 1 {
 			ct.Dense = append(ct.Dense, wordMask(lo, hi, 0))
-		} else if ct.Words == 2 && !isCat(t, u) {
-			m0 := wordMask(lo, hi, 0)
-			m1 := wordMask(lo, hi, 1)
-			o2 := off2(u)
-			th := t.Cond[u]
-			switch {
-			case m1 == ^uint32(0):
-				ct.w0Off2 = append(ct.w0Off2, o2)
-				ct.W0Thr = append(ct.W0Thr, th)
-				ct.W0Mask = append(ct.W0Mask, m0)
-			case m0 == ^uint32(0):
-				ct.w1Off2 = append(ct.w1Off2, o2)
-				ct.W1Thr = append(ct.W1Thr, th)
-				ct.W1Mask = append(ct.W1Mask, m1)
-			default:
-				ct.w01Off2 = append(ct.w01Off2, o2)
-				ct.W01Thr = append(ct.W01Thr, th)
-				ct.W01Mask0 = append(ct.W01Mask0, m0)
-				ct.W01Mask1 = append(ct.W01Mask1, m1)
-			}
 		}
 	}
 
@@ -425,14 +425,14 @@ func compileTree(t *RawTree, weight float32, compact map[int32]int32, fu int32) 
 	}
 
 	if ct.Words >= 2 && len(ct.CatBits) == 0 {
-		buildTopSubtree(&ct, t, pos, leafIdx, off2)
+		buildTopSubtree(&ct, t, pos, off2)
 	}
 	return ct
 }
 
 // buildTopSubtree compiles the top <= 4 levels of a deep tree into a 32-bit
 // QuickScorer problem whose <= 16 exits point into ct.Nodes.
-func buildTopSubtree(ct *Tree, t *RawTree, bfsPos, leafIdx []int32, off2 func(int32) int32) {
+func buildTopSubtree(ct *Tree, t *RawTree, bfsPos []int32, off2 func(int32) int32) {
 	const maxTopDepth = 4 // at most 2^4 = 16 exit edges (<= 15 internal nodes)
 	var walk func(u int32, depth int)
 	walk = func(u int32, depth int) {
@@ -481,6 +481,29 @@ func (e *Ensemble) expand(row []float32, x2 []float32) {
 	negInf := float32(math.Inf(-1))
 	for c, f := range e.Used {
 		v := row[f]
+		x2[c] = v
+		if v != v {
+			v = negInf
+		}
+		x2[fu+c] = v
+	}
+}
+
+// expandWithMissing writes the doubled feature vector of one row into x2,
+// treating values equal to missing (when useMissing is true) identically to NaN.
+func (e *Ensemble) expandWithMissing(row []float32, x2 []float32, missing float32, useMissing bool) {
+	if !useMissing || math.IsNaN(float64(missing)) {
+		e.expand(row, x2)
+		return
+	}
+	fu := len(e.Used)
+	negInf := float32(math.Inf(-1))
+	nan := float32(math.NaN())
+	for c, f := range e.Used {
+		v := row[f]
+		if v == missing {
+			v = nan
+		}
 		x2[c] = v
 		if v != v {
 			v = negInf

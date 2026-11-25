@@ -8,17 +8,23 @@ import (
 // ---------------------------------------------------------------------------
 // Single-row evaluation.
 //
-// Two strategies are implemented:
+// Strategies implemented:
 //
-//  1. Traverse: branch-free root-to-leaf walk on the breadth-first layout.
+//  1. Stripe (default): Top-2 SIMD tree-striping evaluates the top 2 levels of
+//     V trees simultaneously in one SIMD register, then walks any remaining
+//     levels branchlessly in Nodes.
+//
+//  2. Traverse: branch-free root-to-leaf walk on the breadth-first layout.
 //     The child selection `next = left + !(x < thr)` compiles to a
 //     conditional-set instead of a branch, so there are no mispredictions.
 //
-//  2. QuickScorer (feature-major): all numerical nodes of the ensemble are
+//  3. QuickScorer (feature-major): all numerical nodes of the ensemble are
 //     grouped by feature and sorted by threshold. For a value x, exactly the
 //     nodes with threshold <= x evaluate to "false" (go right); they form a
 //     prefix of the sorted list, found by binary search. Only those nodes
-//     apply their masks. No per-node comparison, no branch per node.
+//     apply their masks.
+//
+//  4. Linear: dot-product evaluation for gblinear boosters.
 // ---------------------------------------------------------------------------
 
 type qsEntry struct {
@@ -106,6 +112,10 @@ func (e *Ensemble) AccLen() int { return e.qs.accLen }
 // PredictRowTraverse adds the raw margins of one row to out (len NumGroup),
 // which is initialised with the base margins. x2 is scratch of len 2*Fu.
 func (e *Ensemble) PredictRowTraverse(row, out, x2 []float32) {
+	if e.IsLinear {
+		e.PredictRowLinear(row, out, nil, 0, false)
+		return
+	}
 	e.expand(row, x2)
 	copy(out, e.Base)
 	for i := range e.Trees {
@@ -197,12 +207,26 @@ func (e *Ensemble) buildStripes() {
 // V trees in parallel (resolving the top 2 levels of V trees branchlessly via
 // SIMD QuickScorer, then walking any remaining levels in Nodes).
 func (e *Ensemble) PredictRowStripe(row, out, x2 []float32) {
+	if e.IsLinear {
+		e.PredictRowLinear(row, out, nil, 0, false)
+		return
+	}
 	e.expand(row, x2)
 	copy(out, e.Base)
-	var accBuf [16]uint32
+	e.evalStripesAndFallback(x2, out)
+}
+
+func (e *Ensemble) evalStripesAndFallback(x2, out []float32) {
+	var stackAcc [16]uint32
+	var accBuf []uint32
+	if e.Lanes <= len(stackAcc) {
+		accBuf = stackAcc[:e.Lanes]
+	} else {
+		accBuf = make([]uint32, e.Lanes)
+	}
 	for si := range e.stripes {
 		st := &e.stripes[si]
-		evalStripeW1(st.off2, st.thr, st.mask, x2, st.steps, accBuf[:e.Lanes])
+		evalStripeW1(st.off2, st.thr, st.mask, x2, st.steps, accBuf)
 		for lane, ti := range st.trees {
 			t := &e.Trees[ti]
 			nodes := t.Nodes
@@ -224,6 +248,65 @@ func (e *Ensemble) PredictRowStripe(row, out, x2 []float32) {
 	for _, ti := range e.stripeFallback {
 		t := &e.Trees[ti]
 		out[t.Group] += t.Leaves[t.traverse(x2)]
+	}
+}
+
+// PredictRowLinear evaluates a gblinear model for one row into out.
+func (e *Ensemble) PredictRowLinear(row, out, baseMargin []float32, missing float32, useMissing bool) {
+	k := e.NumGroup
+	fCount := e.NumFeature
+	if len(baseMargin) == k {
+		copy(out, baseMargin)
+	} else {
+		copy(out, e.Base)
+	}
+	biasOff := fCount * k
+	for g := 0; g < k; g++ {
+		out[g] += e.LinearWeights[biasOff+g]
+	}
+	for f := 0; f < fCount; f++ {
+		v := row[f]
+		if v != v || (useMissing && v == missing) {
+			continue
+		}
+		wOff := f * k
+		for g := 0; g < k; g++ {
+			out[g] += v * e.LinearWeights[wOff+g]
+		}
+	}
+}
+
+// PredictRowRange evaluates trees [treeStart, treeEnd) for one row with optional
+// per-row baseMargin and custom missing sentinel.
+func (e *Ensemble) PredictRowRange(row, out, x2 []float32, treeStart, treeEnd int, baseMargin []float32, missing float32, useMissing bool) {
+	if e.IsLinear {
+		e.PredictRowLinear(row, out, baseMargin, missing, useMissing)
+		return
+	}
+	e.expandWithMissing(row, x2, missing, useMissing)
+	if len(baseMargin) == e.NumGroup {
+		copy(out, baseMargin)
+	} else {
+		copy(out, e.Base)
+	}
+	if treeStart == 0 && treeEnd == len(e.Trees) && len(e.stripes) > 0 {
+		e.evalStripesAndFallback(x2, out)
+		return
+	}
+	for ti := treeStart; ti < treeEnd; ti++ {
+		t := &e.Trees[ti]
+		out[t.Group] += t.Leaves[t.traverse(x2)]
+	}
+}
+
+// PredictLeafRow evaluates trees PrimaryTrees[rawTreeStart:rawTreeEnd] for one row
+// and writes the reached XGBoost leaf node IDs into out.
+func (e *Ensemble) PredictLeafRow(row []float32, out []int32, x2 []float32, rawTreeStart, rawTreeEnd int, missing float32, useMissing bool) {
+	e.expandWithMissing(row, x2, missing, useMissing)
+	for i := rawTreeStart; i < rawTreeEnd; i++ {
+		ti := e.PrimaryTrees[i]
+		t := &e.Trees[ti]
+		out[i-rawTreeStart] = t.LeafNodeIDs[t.traverse(x2)]
 	}
 }
 
@@ -262,6 +345,10 @@ func (t *Tree) catRight(c int32, x2 []float32) int32 {
 // PredictRowQS computes the raw margins of one row with the feature-major
 // QuickScorer. acc is scratch of len AccLen().
 func (e *Ensemble) PredictRowQS(row, out []float32, acc []uint32) {
+	if e.IsLinear {
+		e.PredictRowLinear(row, out, nil, 0, false)
+		return
+	}
 	q := &e.qs
 	acc = acc[:q.accLen]
 	for i := range acc {

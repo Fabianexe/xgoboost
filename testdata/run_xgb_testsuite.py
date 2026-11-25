@@ -82,12 +82,31 @@ def inject_edge_values(X: np.ndarray, bst: xgb.Booster, rng: np.random.Generator
     return X
 
 
+def encode_float_list(arr: np.ndarray) -> List[Any]:
+    flat_x: List[Any] = []
+    for v in np.asarray(arr, dtype=np.float32).ravel():
+        fv = float(v)
+        if math.isnan(fv):
+            flat_x.append(None)
+        elif math.isinf(fv):
+            flat_x.append("Inf" if fv > 0 else "-Inf")
+        else:
+            flat_x.append(fv)
+    return flat_x
+
+
 def export_case(
     out_dir: str,
     name: str,
     bst: xgb.Booster,
     X_test: np.ndarray,
     dtest: Optional[xgb.DMatrix] = None,
+    *,
+    is_linear: bool = False,
+    is_dart: bool = False,
+    num_rounds: int = 0,
+    num_group: int = 1,
+    rng: Optional[np.random.Generator] = None,
 ) -> None:
     json_path = os.path.join(out_dir, f"{name}.json")
     ubj_path = os.path.join(out_dir, f"{name}.ubj")
@@ -103,23 +122,53 @@ def export_case(
         margin = bst.inplace_predict(X_test, predict_type="margin")
         pred = bst.inplace_predict(X_test, predict_type="value")
 
-    flat_x = []
-    for v in X_test.astype(np.float32).ravel():
-        fv = float(v)
-        if math.isnan(fv):
-            flat_x.append(None)
-        elif math.isinf(fv):
-            flat_x.append("Inf" if fv > 0 else "-Inf")
-        else:
-            flat_x.append(fv)
-
-    payload = {
+    payload: Dict[str, Any] = {
         "num_feature": int(X_test.shape[1]),
         "num_rows": int(X_test.shape[0]),
-        "X": flat_x,
+        "X": encode_float_list(X_test),
         "margin": [float(v) for v in np.asarray(margin, dtype=np.float32).ravel()],
         "pred": [float(v) for v in np.asarray(pred, dtype=np.float32).ravel()],
     }
+
+    if not is_linear and num_rounds >= 5:
+        iter_range = (1, 4)
+        if dtest is not None:
+            ipred = bst.predict(dtest, iteration_range=iter_range)
+        else:
+            ipred = bst.inplace_predict(X_test, predict_type="value", iteration_range=iter_range)
+        payload["iter_range"] = list(iter_range)
+        payload["iter_pred"] = [float(v) for v in np.asarray(ipred, dtype=np.float32).ravel()]
+
+    if not is_linear and dtest is not None and num_rounds >= 1:
+        leaf = bst.predict(dtest, pred_leaf=True)
+        payload["leaf"] = [int(v) for v in np.asarray(leaf, dtype=np.int32).ravel()]
+
+    if not is_linear and rng is not None:
+        # Custom missing sentinel (-999.0) check on rows with NaNs replaced by -999.0
+        if not np.any(X_test == -999.0):
+            X_cm = X_test.copy().astype(np.float32)
+            X_cm[np.isnan(X_cm)] = np.float32(-999.0)
+            if dtest is None:
+                cm_pred = bst.inplace_predict(X_cm, predict_type="value", missing=-999.0)
+                payload["has_custom_missing"] = True
+                payload["custom_missing"] = -999.0
+                payload["X_custom_missing"] = encode_float_list(X_cm)
+                payload["custom_missing_pred"] = [float(v) for v in np.asarray(cm_pred, dtype=np.float32).ravel()]
+
+        # Per-row BaseMargin check (Note: XGBoost 2.1.4 inplace_predict omits weight_drop on DART
+        # when base_margin is supplied, so DART base_margin is verified via DMatrix on finite inputs.)
+        bm = rng.uniform(-1.5, 1.5, size=(X_test.shape[0], num_group)).astype(np.float32)
+        if dtest is not None:
+            dtest_bm = xgb.DMatrix(X_test, base_margin=bm.ravel() if num_group == 1 else bm)
+            bm_pred = bst.predict(dtest_bm, output_margin=False)
+            payload["base_margin"] = [float(v) for v in bm.ravel()]
+            payload["base_margin_pred"] = [float(v) for v in np.asarray(bm_pred, dtype=np.float32).ravel()]
+        elif not is_dart:
+            bm_arg = bm.ravel() if num_group == 1 else bm
+            bm_pred = bst.inplace_predict(X_test, predict_type="value", base_margin=bm_arg)
+            payload["base_margin"] = [float(v) for v in bm.ravel()]
+            payload["base_margin_pred"] = [float(v) for v in np.asarray(bm_pred, dtype=np.float32).ravel()]
+
     with open(cases_path, "w", encoding="utf-8") as f:
         json.dump(payload, f)
 
@@ -146,8 +195,22 @@ def generate_suite(out_dir: str) -> int:
         p.setdefault("nthread", 1)
         bst = xgb.train(p, dtrain, num_boost_round=rounds)
 
-        X_test = inject_edge_values(X_f32[: min(64, len(X_f32))], bst, rng)
-        export_case(out_dir, name, bst, X_test)
+        is_lin = p.get("booster") == "gblinear"
+        is_dart = p.get("booster") == "dart"
+        ng = max(int(p.get("num_class", 0)), 1)
+        if y.ndim == 2:
+            ng = max(ng, y.shape[1])
+        if "quantile_alpha" in p and np.ndim(p["quantile_alpha"]) > 0:
+            ng = max(ng, len(p["quantile_alpha"]))
+
+        if is_lin:
+            X_test = np.ascontiguousarray(X_f32[: min(48, len(X_f32))].copy(), dtype=np.float32)
+            X_test[rng.random(X_test.shape) < 0.15] = np.nan
+            dtest = xgb.DMatrix(X_test)
+            export_case(out_dir, name, bst, X_test, dtest, is_linear=True, num_rounds=rounds, num_group=ng)
+        else:
+            X_test = inject_edge_values(X_f32[: min(64, len(X_f32))], bst, rng)
+            export_case(out_dir, name, bst, X_test, is_linear=False, is_dart=is_dart, num_rounds=rounds, num_group=ng, rng=rng)
         count += 1
 
     # -------------------------------------------------------------------------
@@ -495,8 +558,75 @@ def generate_suite(out_dir: str) -> int:
         X_cat_test[3, 2] = float(n_cats - 1)   # highest category (e.g. 79 > 64)
         X_cat_test[4, 0] = 0.0
         dtest_cat = xgb.DMatrix(X_cat_test, feature_types=ftypes, enable_categorical=True)
-        export_case(out_dir, name, bst_cat, X_cat_test, dtest_cat)
+        export_case(out_dir, name, bst_cat, X_cat_test, dtest_cat, num_rounds=15, num_group=1)
         count += 1
+
+    # -------------------------------------------------------------------------
+    # 5. gblinear Boosters & Leaf-Prediction Finite DMatrix Cases
+    # -------------------------------------------------------------------------
+    add_numeric_case(
+        "gblinear_reg",
+        X_base,
+        y_reg,
+        {"booster": "gblinear", "objective": "reg:squarederror"},
+        rounds=20,
+    )
+    add_numeric_case(
+        "gblinear_logistic",
+        X_base,
+        y_bin,
+        {"booster": "gblinear", "objective": "binary:logistic"},
+        rounds=20,
+    )
+    add_numeric_case(
+        "gblinear_multiclass",
+        X_digits,
+        y_digits,
+        {"booster": "gblinear", "objective": "multi:softprob", "num_class": 10},
+        rounds=10,
+    )
+
+    # Finite DMatrix leaf test for multi-class + num_parallel_tree > 1
+    d_digits = xgb.DMatrix(np.ascontiguousarray(X_digits[:64], dtype=np.float32), label=y_digits[:64])
+    bst_leaf_mc = xgb.train(
+        {"objective": "multi:softprob", "num_class": 10, "num_parallel_tree": 2, "max_depth": 3, "seed": 1994, "nthread": 1},
+        d_digits,
+        num_boost_round=4,
+    )
+    X_digits_test = np.ascontiguousarray(X_digits[64:96], dtype=np.float32)
+    X_digits_test[rng.random(X_digits_test.shape) < 0.1] = np.nan
+    export_case(
+        out_dir,
+        "leaf_multiclass_parallel",
+        bst_leaf_mc,
+        X_digits_test,
+        xgb.DMatrix(X_digits_test),
+        num_rounds=4,
+        num_group=10,
+        rng=rng,
+    )
+    count += 1
+
+    # Finite DART test via DMatrix validating leaf + base_margin + iteration_range together
+    bst_dart_dmat = xgb.train(
+        {"booster": "dart", "objective": "reg:squarederror", "rate_drop": 0.25, "max_depth": 4, "seed": 1994, "nthread": 1},
+        xgb.DMatrix(np.ascontiguousarray(X_base, dtype=np.float32), label=y_reg),
+        num_boost_round=10,
+    )
+    X_dart_test = np.ascontiguousarray(X_base[:32], dtype=np.float32)
+    X_dart_test[rng.random(X_dart_test.shape) < 0.15] = np.nan
+    export_case(
+        out_dir,
+        "dart_dmat_leaf_basemargin",
+        bst_dart_dmat,
+        X_dart_test,
+        xgb.DMatrix(X_dart_test),
+        is_dart=True,
+        num_rounds=10,
+        num_group=1,
+        rng=rng,
+    )
+    count += 1
 
     return count
 

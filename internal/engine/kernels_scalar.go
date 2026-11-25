@@ -40,41 +40,6 @@ func kernelW1(tileOff []int32, thr []float32, dense []uint32, tile []float32, c,
 	}
 }
 
-func kernelW2(t *Tree, tile []float32, c, nv int, acc []uint32, chunk int) {
-	cnt := nv * scalarLanes
-	hi := acc[chunk:]
-	for j := 0; j < cnt; j++ {
-		acc[j] = ^uint32(0)
-		hi[j] = ^uint32(0)
-	}
-	for i, off := range t.W0TileOff {
-		base := int(off) + c
-		th := t.W0Thr[i]
-		m := t.W0Mask[i]
-		for j := 0; j < cnt; j++ {
-			acc[j] &= m | mask32(tile[base+j] < th)
-		}
-	}
-	for i, off := range t.W1TileOff {
-		base := int(off) + c
-		th := t.W1Thr[i]
-		m := t.W1Mask[i]
-		for j := 0; j < cnt; j++ {
-			hi[j] &= m | mask32(tile[base+j] < th)
-		}
-	}
-	for i, off := range t.W01TileOff {
-		base := int(off) + c
-		th := t.W01Thr[i]
-		m0, m1 := t.W01Mask0[i], t.W01Mask1[i]
-		for j := 0; j < cnt; j++ {
-			g := mask32(tile[base+j] < th)
-			acc[j] &= m0 | g
-			hi[j] &= m1 | g
-		}
-	}
-}
-
 func kernelWN(t *Tree, tile []float32, c int, acc []uint32, gl []uint32, chunk int) {
 	for w := 0; w < t.Words; w++ {
 		row := acc[w*chunk : w*chunk+scalarLanes]

@@ -1,7 +1,6 @@
 package xgoboost_test
 
 import (
-	"math"
 	"os"
 	"testing"
 
@@ -57,7 +56,7 @@ func BenchmarkInference(b *testing.B) {
 			}
 
 			// Build a 1024-row benchmark batch by repeating the fixture test data.
-			baseFeat, fc := loadFixtureCases(&testing.T{}, "testdata/models/"+modelName+".cases.json")
+			baseFeat, fc := loadFixtureCases(b, "testdata/models/"+modelName+".cases.json")
 			const batchRows = 1024
 			F := fc.NumFeature
 			G := m.NumGroups()
@@ -129,30 +128,6 @@ func BenchmarkInference(b *testing.B) {
 	}
 }
 
-func BenchmarkSigmoidVsStdlib(b *testing.B) {
-	const n = 4096
-	src := make([]float32, n)
-	for i := range src {
-		src[i] = float32(i-n/2) * 0.01
-	}
-	buf := make([]float32, n)
-
-	b.Run("StdlibMathExp", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
-			copy(buf, src)
-			for j, x := range buf {
-				buf[j] = float32(1.0 / (1.0 + math.Exp(-float64(x))))
-			}
-		}
-	})
-
-	m, err := xgoboost.LoadFile("testdata/models/bin_d6.ubj")
-	if err != nil {
-		b.Fatal(err)
-	}
-	_ = m
-}
-
 func BenchmarkVsXGBoost(b *testing.B) {
 	models := []string{"reg_d4", "bin_d6", "multi_softprob_d5", "deep_d10", "dart_d4", "poisson_d4"}
 	batchSizes := []int{1, 16, 64, 256, 1024, 4096}
@@ -163,7 +138,7 @@ func BenchmarkVsXGBoost(b *testing.B) {
 			if err != nil {
 				b.Fatalf("LoadFile: %v", err)
 			}
-			baseFeat, fc := loadFixtureCases(&testing.T{}, "testdata/models/"+modelName+".cases.json")
+			baseFeat, fc := loadFixtureCases(b, "testdata/models/"+modelName+".cases.json")
 			F := fc.NumFeature
 			W := m.OutputWidth()
 
@@ -229,7 +204,7 @@ func BenchmarkPredictMethods(b *testing.B) {
 			if err != nil {
 				b.Fatalf("LoadFile: %v", err)
 			}
-			baseFeat, fc := loadFixtureCases(&testing.T{}, "testdata/models/"+modelName+".cases.json")
+			baseFeat, fc := loadFixtureCases(b, "testdata/models/"+modelName+".cases.json")
 			F := fc.NumFeature
 			W := m.OutputWidth()
 

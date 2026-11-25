@@ -13,6 +13,9 @@ func scalarExp(x float32) float32 {
 // SoftmaxRows applies softmax in-place over rows of width k, using SIMD ExpSlice
 // across the entire buffer.
 func SoftmaxRows(s []float32, k int) {
+	if k <= 0 {
+		return
+	}
 	n := (len(s) / k) * k
 	s = s[:n]
 	for base := 0; base < n; base += k {
