@@ -31,6 +31,26 @@ Issues, bug reports, benchmark feedback, and pull requests are very welcome! Fee
 - **Zero-Allocation in steady state:** Goroutine-safe `Model` with pooled scratch buffers (`0 allocs/op`).
 - **Portable Fallback:** Compiles and runs without `GOEXPERIMENT=simd` using a branchless scalar fallback.
 
+## Installation
+
+Requires **Go 1.27** or newer (pure Go, no Cgo, zero external dependencies).
+
+```bash
+go get github.com/Fabianexe/xgoboost@latest
+```
+
+To pin a specific tagged beta release:
+
+```bash
+go get github.com/Fabianexe/xgoboost@v0.1.0
+```
+
+Build or run your application with `GOEXPERIMENT=simd` to enable hardware SIMD acceleration (omitting it automatically uses the portable scalar fallback):
+
+```bash
+GOEXPERIMENT=simd go build ./...
+```
+
 ## Quickstart
 
 ```go
